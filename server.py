@@ -50,11 +50,14 @@ def user():
         u.setdefault('dmsInitials','ZK1')
     return u
 
+def owns(u,r):
+    return r.get('salesEmail','').lower() in [u['email']]+u.get('previousEmails',[])
+
 def visible(u,r):
-    return u['role']=='System Admin' or (u['role']=='Salesperson' and r.get('salesEmail','').lower()==u['email']) or (u['role'] in ('Store Admin','Store Manager') and r.get('store') in u.get('locations',[]))
+    return u['role']=='System Admin' or (u['role']=='Salesperson' and owns(u,r)) or (u['role'] in ('Store Admin','Store Manager') and r.get('store') in u.get('locations',[]))
 
 def editable(u,r):
-    return u['role']=='System Admin' or (u['role']=='Salesperson' and r.get('salesEmail','').lower()==u['email']) or (u['role']=='Store Admin' and r.get('store') in u.get('locations',[]))
+    return u['role']=='System Admin' or (u['role']=='Salesperson' and owns(u,r)) or (u['role']=='Store Admin' and r.get('store') in u.get('locations',[]))
 
 @app.errorhandler(PermissionError)
 def forbidden(e):return fail(str(e),403)
@@ -82,6 +85,7 @@ def employees():
     rows=[]
     for doc in collection('users').stream():
         d=doc.to_dict(); d['email']=doc.id
+        if d.get('renamedTo'): continue
         rows.append({k:d.get(k) for k in ('email','name','role','locations','homeStore','dmsInitials','active')})
     return jsonify(employees=rows)
 
@@ -91,13 +95,18 @@ def save_employee(email):
     b=request.get_json(silent=True)
     if not isinstance(b,dict): return fail('Invalid employee data')
     if not re.fullmatch(r'[a-z0-9._+-]+@'+re.escape(ALLOWED_DOMAIN),email): return fail('Company email required')
+    new_email=b.get('email',email)
+    if not isinstance(new_email,str): return fail('Invalid email')
+    new_email=new_email.strip().lower()
+    if not re.fullmatch(r'[a-z0-9._+-]+@'+re.escape(ALLOWED_DOMAIN),new_email): return fail('Company email required')
+    if new_email!=email and (request.method=='POST' or email==actor['email'] or email==BOOTSTRAP_ADMIN or new_email==BOOTSTRAP_ADMIN): return fail('This account email cannot be changed',409)
     name=b.get('name'); role=b.get('role'); home=b.get('homeStore'); initials=b.get('dmsInitials'); locations=b.get('locations'); active=b.get('active')
     if not isinstance(name,str) or not name.strip() or len(name)>120: return fail('Valid full name required')
     if role not in ROLES or home not in STORES or not isinstance(active,bool): return fail('Invalid role, location or status')
-    if not isinstance(initials,str) or not re.fullmatch(r'[A-Za-z0-9]{1,20}',initials): return fail('Valid DMS initials required')
+    if not isinstance(initials,str) or not re.fullmatch(r'[A-Za-z0-9]{1,20}',initials): return fail('Valid Salesperson ID required')
     if not isinstance(locations,list) or any(x not in STORES for x in locations): return fail('Invalid additional locations')
     if email==actor['email'] and (role!='System Admin' or not active): return fail('You cannot deactivate or demote your own account',409)
-    data=dict(email=email,name=name.strip(),role=role,homeStore=home,dmsInitials=initials.upper(),locations=STORES if role=='System Admin' else list(dict.fromkeys([home]+locations)),active=active)
+    data=dict(email=new_email,name=name.strip(),role=role,homeStore=home,dmsInitials=initials.upper(),locations=STORES if role=='System Admin' else list(dict.fromkeys([home]+locations)),active=active)
     ref=collection('users').document(email); audit=collection('employee_audit').document(); creating=request.method=='POST'
     @firestore.transactional
     def commit(tx):
@@ -107,10 +116,18 @@ def save_employee(email):
         old=ref.get(transaction=tx)
         if old.exists==creating: return False
         before=old.to_dict() if old.exists else {}
-        tx.set(ref,data,merge=True)
+        if before.get('renamedTo'): return False
+        if new_email!=email:
+            target=collection('users').document(new_email)
+            if target.get(transaction=tx).exists: return False
+            data['previousEmails']=list(dict.fromkeys(before.get('previousEmails',[])+[email]))
+            tx.set(target,{**before,**data})
+            tx.update(ref,{'active':False,'renamedTo':new_email})
+        else:
+            tx.set(ref,data,merge=True)
         tx.set(audit,dict(actor=actor['email'],employee=email,before={k:before.get(k) for k in data},after=data,at=firestore.SERVER_TIMESTAMP))
         return True
-    if not commit(client.transaction()): return fail('Employee already exists' if creating else 'Employee not found',409)
+    if not commit(client.transaction()): return fail('Employee already exists' if creating else 'Employee not found or target email already reserved',409)
     return jsonify(employee=data)
 
 @app.get('/api/employee-audit')
@@ -423,7 +440,7 @@ def submit_support_ticket():
         if info.get('status')=='saved':return jsonify(ok=True,emailStatus=info.get('emailStatus','unknown'),duplicate=True)
         return fail('Ticket outcome pending or unknown. Contact IT before submitting again.',409)
     title='[TEST] '+title
-    details += '\n\nSource: Appraisals TEST 02.9.4b\nStore: '+str(u.get('homeStore') or ', '.join(u.get('locations',[])))+'\nTicket reference: '+request_id
+    details += '\n\nSource: Appraisals TEST 02.9.4c\nStore: '+str(u.get('homeStore') or ', '.join(u.get('locations',[])))+'\nTicket reference: '+request_id
     now=datetime.datetime.now(datetime.timezone.utc).isoformat()
     row=[now,u.get('name',u['email']),u['email'],title,details,u['email'],'','New','']
     try:
@@ -567,10 +584,10 @@ def retry_notification(record_id):
     return jsonify(notification=notify_export(r,rev,export['url'],pdf))
 
 @app.get('/api/health')
-def health():return jsonify(status='ok',environment='TEST',version='02.9.4b')
+def health():return jsonify(status='ok',environment='TEST',version='02.9.4c')
 
 if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.getenv('PORT','8080')))
 
-# Build: 02.9.4b redeploy 20261129-r2
+# Build: 02.9.4c redeploy 20261129-r2
 
 # Employee layout build 20261129-r3
