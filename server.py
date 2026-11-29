@@ -119,9 +119,14 @@ def save_employee(email):
         if before.get('renamedTo'): return False
         if new_email!=email:
             target=collection('users').document(new_email)
-            if target.get(transaction=tx).exists: return False
-            data['previousEmails']=list(dict.fromkeys(before.get('previousEmails',[])+[email]))
-            tx.set(target,{**before,**data})
+            target_doc=target.get(transaction=tx)
+            if target_doc.exists:
+                reserved=target_doc.to_dict()
+                if (new_email not in before.get('previousEmails',[]) or reserved.get('active') is not False or not reserved.get('renamedTo') or reserved['renamedTo'] not in [email]+before.get('previousEmails',[])): return False
+            data['previousEmails']=[x for x in dict.fromkeys(before.get('previousEmails',[])+[email]) if x!=new_email]
+            restored={**before,**data}
+            restored.pop('renamedTo',None)
+            tx.set(target,restored)
             tx.update(ref,{'active':False,'renamedTo':new_email})
         else:
             tx.set(ref,data,merge=True)
@@ -440,7 +445,7 @@ def submit_support_ticket():
         if info.get('status')=='saved':return jsonify(ok=True,emailStatus=info.get('emailStatus','unknown'),duplicate=True)
         return fail('Ticket outcome pending or unknown. Contact IT before submitting again.',409)
     title='[TEST] '+title
-    details += '\n\nSource: Appraisals TEST 02.9.4c\nStore: '+str(u.get('homeStore') or ', '.join(u.get('locations',[])))+'\nTicket reference: '+request_id
+    details += '\n\nSource: Appraisals TEST 02.9.4d\nStore: '+str(u.get('homeStore') or ', '.join(u.get('locations',[])))+'\nTicket reference: '+request_id
     now=datetime.datetime.now(datetime.timezone.utc).isoformat()
     row=[now,u.get('name',u['email']),u['email'],title,details,u['email'],'','New','']
     try:
@@ -584,10 +589,10 @@ def retry_notification(record_id):
     return jsonify(notification=notify_export(r,rev,export['url'],pdf))
 
 @app.get('/api/health')
-def health():return jsonify(status='ok',environment='TEST',version='02.9.4c')
+def health():return jsonify(status='ok',environment='TEST',version='02.9.4d')
 
 if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.getenv('PORT','8080')))
 
-# Build: 02.9.4c redeploy 20261129-r2
+# Build: 02.9.4d redeploy 20261129-r2
 
 # Employee layout build 20261129-r3
