@@ -24,7 +24,11 @@ def identity():
     if not AUDIENCE: raise PermissionError('IAP_AUDIENCE is not configured')
     token=request.headers.get('X-Goog-IAP-JWT-Assertion','')
     if not token: raise PermissionError('IAP identity missing; use the protected Cloud Run URL')
-    claims=id_token.verify_token(token,Request(),audience=AUDIENCE,certs_url='https://www.gstatic.com/iap/verify/public_key')
+    try:
+        claims=id_token.verify_token(token,Request(),audience=AUDIENCE,certs_url='https://www.gstatic.com/iap/verify/public_key')
+    except ValueError as exc:
+        raise PermissionError('Invalid IAP identity') from exc
+    if claims.get('iss') != 'https://cloud.google.com/iap': raise PermissionError('Invalid IAP issuer')
     email=str(claims.get('email','')).lower()
     if not email.endswith('@'+ALLOWED_DOMAIN): raise PermissionError('Company Google account required')
     return email
@@ -35,7 +39,7 @@ def user():
     if doc.exists:
         u=doc.to_dict()
         if u.get('role') not in ROLES: raise PermissionError('Invalid account role')
-        if not u.get('active',False): raise PermissionError('Account disabled')
+        if u.get('renamedTo') or not u.get('active',False): raise PermissionError('Account disabled')
     elif email==BOOTSTRAP_ADMIN:
         u={'email':email,'name':email.split('@')[0],'role':'System Admin','locations':STORES,'active':True}
         collection('users').document(email).set(u)
@@ -445,7 +449,7 @@ def submit_support_ticket():
         if info.get('status')=='saved':return jsonify(ok=True,emailStatus=info.get('emailStatus','unknown'),duplicate=True)
         return fail('Ticket outcome pending or unknown. Contact IT before submitting again.',409)
     title='[TEST] '+title
-    details += '\n\nSource: Appraisals TEST 02.9.4e\nStore: '+str(u.get('homeStore') or ', '.join(u.get('locations',[])))+'\nTicket reference: '+request_id
+    details += '\n\nSource: Appraisals TEST 02.9.5a\nStore: '+str(u.get('homeStore') or ', '.join(u.get('locations',[])))+'\nTicket reference: '+request_id
     now=datetime.datetime.now(datetime.timezone.utc).isoformat()
     row=[now,u.get('name',u['email']),u['email'],title,details,u['email'],'','New','']
     try:
@@ -483,8 +487,8 @@ def submit_support_ticket():
 @app.post('/api/support/ask')
 def support_ask():
     try:
-        u=identity()
-    except Exception:
+        u=user()
+    except PermissionError:
         return fail('Sign in to use the support assistant.',401)
     payload=request.get_json(silent=True) or {}
     question=str(payload.get('question','')).strip()
@@ -589,10 +593,10 @@ def retry_notification(record_id):
     return jsonify(notification=notify_export(r,rev,export['url'],pdf))
 
 @app.get('/api/health')
-def health():return jsonify(status='ok',environment='TEST',version='02.9.4e')
+def health():return jsonify(status='ok',environment='TEST',version='02.9.5a')
 
 if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.getenv('PORT','8080')))
 
-# Build: 02.9.4e navigation polish 20261129-r1
+# Build: 02.9.5a navigation polish 20261129-r1
 
 # Employee layout build 20261129-r3
