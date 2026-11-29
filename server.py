@@ -570,3 +570,5 @@ def retry_notification(record_id):
 def health():return jsonify(status='ok',environment='TEST',version='02.9.4a')
 
 if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.getenv('PORT','8080')))
+
+# Build: 02.9.4a redeploy 20261129-r2
