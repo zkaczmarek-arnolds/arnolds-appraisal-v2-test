@@ -71,6 +71,56 @@ def bootstrap():
     records=[s.to_dict() for s in collection('records').stream() if visible(u,s.to_dict())]
     return jsonify(user=u,records=records)
 
+def employee_admin():
+    u=user()
+    if u['role']!='System Admin': raise PermissionError('System Admin required')
+    return u
+
+@app.get('/api/employees')
+def employees():
+    employee_admin()
+    rows=[]
+    for doc in collection('users').stream():
+        d=doc.to_dict(); d['email']=doc.id
+        rows.append({k:d.get(k) for k in ('email','name','role','locations','homeStore','dmsInitials','active')})
+    return jsonify(employees=rows)
+
+@app.route('/api/employees/<email>',methods=['PUT','POST'])
+def save_employee(email):
+    actor=employee_admin(); email=email.lower().strip()
+    b=request.get_json(silent=True)
+    if not isinstance(b,dict): return fail('Invalid employee data')
+    if not re.fullmatch(r'[a-z0-9._+-]+@'+re.escape(ALLOWED_DOMAIN),email): return fail('Company email required')
+    name=b.get('name'); role=b.get('role'); home=b.get('homeStore'); initials=b.get('dmsInitials'); locations=b.get('locations'); active=b.get('active')
+    if not isinstance(name,str) or not name.strip() or len(name)>120: return fail('Valid full name required')
+    if role not in ROLES or home not in STORES or not isinstance(active,bool): return fail('Invalid role, location or status')
+    if not isinstance(initials,str) or not re.fullmatch(r'[A-Za-z0-9]{1,20}',initials): return fail('Valid DMS initials required')
+    if not isinstance(locations,list) or any(x not in STORES for x in locations): return fail('Invalid additional locations')
+    if email==actor['email'] and (role!='System Admin' or not active): return fail('You cannot deactivate or demote your own account',409)
+    data=dict(email=email,name=name.strip(),role=role,homeStore=home,dmsInitials=initials.upper(),locations=STORES if role=='System Admin' else list(dict.fromkeys([home]+locations)),active=active)
+    ref=collection('users').document(email); audit=collection('employee_audit').document(); creating=request.method=='POST'
+    @firestore.transactional
+    def commit(tx):
+        # Recheck the actor within the same transaction; self-demotion is prohibited.
+        a=collection('users').document(actor['email']).get(transaction=tx)
+        if not a.exists or a.to_dict().get('role')!='System Admin' or not a.to_dict().get('active'): raise PermissionError('System Admin required')
+        old=ref.get(transaction=tx)
+        if old.exists==creating: return False
+        before=old.to_dict() if old.exists else {}
+        tx.set(ref,data,merge=True)
+        tx.set(audit,dict(actor=actor['email'],employee=email,before={k:before.get(k) for k in data},after=data,at=firestore.SERVER_TIMESTAMP))
+        return True
+    if not commit(client.transaction()): return fail('Employee already exists' if creating else 'Employee not found',409)
+    return jsonify(employee=data)
+
+@app.get('/api/employee-audit')
+def employee_audit():
+    employee_admin()
+    rows=[]
+    for doc in collection('employee_audit').order_by('at',direction=firestore.Query.DESCENDING).limit(100).stream():
+        d=doc.to_dict(); d['at']=d['at'].isoformat() if d.get('at') else ''; rows.append(d)
+    return jsonify(entries=rows)
+
 @app.post('/api/records')
 def create():
     u=user()
@@ -373,7 +423,7 @@ def submit_support_ticket():
         if info.get('status')=='saved':return jsonify(ok=True,emailStatus=info.get('emailStatus','unknown'),duplicate=True)
         return fail('Ticket outcome pending or unknown. Contact IT before submitting again.',409)
     title='[TEST] '+title
-    details += '\n\nSource: Appraisals TEST 02.9.3\nStore: '+str(u.get('homeStore') or ', '.join(u.get('locations',[])))+'\nTicket reference: '+request_id
+    details += '\n\nSource: Appraisals TEST 02.9.4\nStore: '+str(u.get('homeStore') or ', '.join(u.get('locations',[])))+'\nTicket reference: '+request_id
     now=datetime.datetime.now(datetime.timezone.utc).isoformat()
     row=[now,u.get('name',u['email']),u['email'],title,details,u['email'],'','New','']
     try:
@@ -517,6 +567,6 @@ def retry_notification(record_id):
     return jsonify(notification=notify_export(r,rev,export['url'],pdf))
 
 @app.get('/api/health')
-def health():return jsonify(status='ok',environment='TEST',version='02.9.3')
+def health():return jsonify(status='ok',environment='TEST',version='02.9.4')
 
 if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.getenv('PORT','8080')))
