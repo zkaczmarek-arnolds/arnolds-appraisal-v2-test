@@ -209,27 +209,20 @@ def update(record_id):
         if not snap.exists:raise ValueError('Appraisal not found')
         old=snap.to_dict()
         if not visible(u,old) or not editable(u,old):raise PermissionError('Not allowed to edit this appraisal')
-        if old['status']=='Finalized' and u['role']!='System Admin':raise PermissionError('Finalized appraisals are locked')
+        completed=('Submitted','Finalized')
         newstatus=body.get('status',old['status'])
-        transitions={'Draft':{'Draft','Submitted','Unused'},'Blank Printed':{'Blank Printed','Draft','Submitted','Unused'},'Submitted':{'Submitted','Finalized'},'Finalized':{'Finalized'},'Unused':{'Unused'},'Void':{'Void'}}
+        transitions={'Draft':{'Draft','Finalized','Unused'},'Blank Printed':{'Blank Printed','Draft','Finalized','Unused'},'Submitted':{'Finalized'},'Finalized':{'Finalized'},'Unused':set(),'Void':set()}
         if newstatus not in transitions.get(old['status'],set()):raise ValueError('Invalid status transition')
-        if newstatus=='Finalized' and u['role'] not in ('Store Admin','Store Manager','System Admin'):raise PermissionError('Manager or admin finalization required')
-        if newstatus=='Submitted' and not str(body.get('serial',old.get('serial',''))).strip():raise ValueError('Serial number required')
-        if newstatus=='Finalized' and not str(body.get('customer',old.get('customer',''))).strip():raise ValueError('Customer required')
+        if newstatus=='Finalized' and not str(body.get('serial',old.get('serial',''))).strip():raise ValueError('Serial number required')
         allowed=('status','serial','make','model','customer','stock','data','initials','store','revisions')
         updates={k:body[k] for k in allowed if k in body}
         previous_revision=int(old.get('revisions',0))
         requested_revision=updates.get('revisions',previous_revision)
         if type(requested_revision) is not int:raise ValueError('Invalid revision number')
-        if old['status'] in ('Finalized','Unused','Void'):
-            raise PermissionError('This appraisal is locked')
-        if old['status']=='Submitted':
-            if newstatus=='Submitted':
-                if body.get('action')!='submit_revision' or requested_revision!=previous_revision+1:
-                    raise PermissionError('Submitted appraisal is locked; submit an explicit new revision')
-            elif any(k not in ('status','revisions') and v!=old.get(k) for k,v in updates.items()) or requested_revision!=previous_revision:
-                raise PermissionError('Finalization cannot change submitted appraisal details')
-        elif newstatus=='Submitted':
+        if old['status'] in completed:
+            if body.get('action')!='submit_revision' or requested_revision!=previous_revision+1:
+                raise PermissionError('Completed appraisal is locked; submit an explicit new revision')
+        elif newstatus=='Finalized':
             if requested_revision!=previous_revision+1:raise ValueError('Invalid submission revision')
         elif requested_revision!=previous_revision:raise ValueError('Revision changes require submission')
         updates['revisions']=requested_revision
@@ -238,11 +231,11 @@ def update(record_id):
         if u['role']!='System Admin' and 'store' in updates and updates['store'] not in u.get('locations',[]):raise PermissionError('Store is not assigned to user')
         if u['role']!='System Admin' and u['role']!='Salesperson' and old.get('store') not in u.get('locations',[]):raise PermissionError('Store not permitted')
         updates['updated']=datetime.datetime.now(datetime.timezone.utc).isoformat()
-        if newstatus=='Finalized' and old['status']=='Submitted':
-            updates['approvedBy']=u['email']
-            updates['approvedAt']=updates['updated']
+        if newstatus=='Finalized':
+            updates['submittedBy']=u['email']
+            updates['submittedAt']=updates['updated']
         audit=old.get('audit',[])
-        audit.append({'at':updates['updated'],'by':u['email'],'action':'STATUS_'+newstatus if newstatus!=old['status'] else 'UPDATED'})
+        audit.append({'at':updates['updated'],'by':u['email'],'action':'REVISION_'+str(requested_revision)+'_SUBMITTED' if newstatus=='Finalized' else ('STATUS_'+newstatus if newstatus!=old['status'] else 'UPDATED')})
         updates['audit']=audit[-500:]
         tx.update(ref,updates)
         old.update(updates)
@@ -309,7 +302,7 @@ def export_submitted(record_id):
     r=snap.to_dict()
     if not visible(u,r):raise PermissionError('Not allowed to view this appraisal')
     if not editable(u,r):raise PermissionError('Not allowed to export this appraisal')
-    if r.get('status')!='Submitted':return fail('Only submitted appraisals can be exported')
+    if r.get('status') not in ('Submitted','Finalized'):return fail('Only submitted appraisals can be exported')
     if not DRIVE_ROOT_FOLDER_ID:return fail('TEST Google Drive destination has not been configured',503)
     try:
         revision=int(request.form.get('revision','-1'))
@@ -451,7 +444,7 @@ def submit_support_ticket():
         if info.get('status')=='saved':return jsonify(ok=True,emailStatus=info.get('emailStatus','unknown'),duplicate=True)
         return fail('Ticket outcome pending or unknown. Contact IT before submitting again.',409)
     title='[TEST] '+title
-    details += '\n\nSource: Appraisals TEST 02.9.5b\nStore: '+str(u.get('homeStore') or ', '.join(u.get('locations',[])))+'\nTicket reference: '+request_id
+    details += '\n\nSource: Appraisals TEST 02.9.5c\nStore: '+str(u.get('homeStore') or ', '.join(u.get('locations',[])))+'\nTicket reference: '+request_id
     now=datetime.datetime.now(datetime.timezone.utc).isoformat()
     row=[now,u.get('name',u['email']),u['email'],title,details,u['email'],'','New','']
     try:
@@ -507,7 +500,7 @@ def support_ask():
         'Known workflow: Save Draft saves to Firestore without Drive export; Submit creates a submitted revision; '
         'Google Drive export organizes files by store, salesperson, appraisal folder; latest exports in main folder, '
         'older submitted versions in Archived Versions. Google Drive export may fail separately from successful submission. '
-        'Manager approval is not confirmed as implemented. Do not claim that it is.'
+        'Submission finalizes the appraisal without manager approval.'
     )
     try:
         response=requests.post('https://api.openai.com/v1/responses',headers={'Authorization':'Bearer '+api_key,'Content-Type':'application/json'},json={
@@ -587,7 +580,7 @@ def retry_notification(record_id):
     u=user();r=collection('records').document(record_id).get().to_dict()
     if not r or not editable(u,r):return fail('Appraisal not available',403)
     rev=int(r.get('revisions',0));export=r.get('driveExport') or {}
-    if r.get('status')!='Submitted' or export.get('revision')!=rev:return fail('Complete Drive export first',409)
+    if r.get('status') not in ('Submitted','Finalized') or export.get('revision')!=rev:return fail('Complete Drive export first',409)
     service=drive_service();folder=export['folderId'];name=record_id+' - Complete Appraisal.pdf'
     files=service.files().list(q=f"'{folder}' in parents and name = '{name}' and trashed = false",fields='files(id)',supportsAllDrives=True,includeItemsFromAllDrives=True).execute().get('files',[])
     if len(files)!=1:return fail('Exported PDF not uniquely available',409)
@@ -595,10 +588,10 @@ def retry_notification(record_id):
     return jsonify(notification=notify_export(r,rev,export['url'],pdf))
 
 @app.get('/api/health')
-def health():return jsonify(status='ok',environment='TEST',version='02.9.5b')
+def health():return jsonify(status='ok',environment='TEST',version='02.9.5c')
 
 if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.getenv('PORT','8080')))
 
-# Build: 02.9.5b navigation polish 20261129-r1
+# Build: 02.9.5c navigation polish 20261129-r1
 
 # Employee layout build 20261129-r3
