@@ -61,7 +61,7 @@ def visible(u,r):
     return u['role']=='System Admin' or (u['role']=='Salesperson' and owns(u,r)) or (u['role'] in ('Store Admin','Store Manager') and r.get('store') in u.get('locations',[]))
 
 def editable(u,r):
-    return u['role']=='System Admin' or (u['role']=='Salesperson' and owns(u,r)) or (u['role']=='Store Admin' and r.get('store') in u.get('locations',[]))
+    return u['role']=='System Admin' or (u['role']=='Salesperson' and owns(u,r)) or (u['role'] in ('Store Admin','Store Manager') and r.get('store') in u.get('locations',[]))
 
 @app.errorhandler(PermissionError)
 def forbidden(e):return fail(str(e),403)
@@ -150,7 +150,6 @@ def employee_audit():
 @app.post('/api/records')
 def create():
     u=user()
-    if u['role']=='Store Manager':return fail('Store managers cannot create appraisals',403)
     body=request.get_json(silent=True) or {}
     if body.get('mode') not in ('draft','blank'):return fail('Invalid mode')
     if not isinstance(body.get('form'),int) or body['form']<0:return fail('Invalid form')
@@ -214,7 +213,7 @@ def update(record_id):
         newstatus=body.get('status',old['status'])
         transitions={'Draft':{'Draft','Submitted','Unused'},'Blank Printed':{'Blank Printed','Draft','Submitted','Unused'},'Submitted':{'Submitted','Finalized'},'Finalized':{'Finalized'},'Unused':{'Unused'},'Void':{'Void'}}
         if newstatus not in transitions.get(old['status'],set()):raise ValueError('Invalid status transition')
-        if newstatus=='Finalized' and u['role'] not in ('Store Admin','System Admin'):raise PermissionError('Manager or admin finalization required')
+        if newstatus=='Finalized' and u['role'] not in ('Store Admin','Store Manager','System Admin'):raise PermissionError('Manager or admin finalization required')
         if newstatus=='Submitted' and not str(body.get('serial',old.get('serial',''))).strip():raise ValueError('Serial number required')
         if newstatus=='Finalized' and not str(body.get('customer',old.get('customer',''))).strip():raise ValueError('Customer required')
         allowed=('status','serial','make','model','customer','stock','data','initials','store','revisions')
@@ -239,6 +238,9 @@ def update(record_id):
         if u['role']!='System Admin' and 'store' in updates and updates['store'] not in u.get('locations',[]):raise PermissionError('Store is not assigned to user')
         if u['role']!='System Admin' and u['role']!='Salesperson' and old.get('store') not in u.get('locations',[]):raise PermissionError('Store not permitted')
         updates['updated']=datetime.datetime.now(datetime.timezone.utc).isoformat()
+        if newstatus=='Finalized' and old['status']=='Submitted':
+            updates['approvedBy']=u['email']
+            updates['approvedAt']=updates['updated']
         audit=old.get('audit',[])
         audit.append({'at':updates['updated'],'by':u['email'],'action':'STATUS_'+newstatus if newstatus!=old['status'] else 'UPDATED'})
         updates['audit']=audit[-500:]
@@ -449,7 +451,7 @@ def submit_support_ticket():
         if info.get('status')=='saved':return jsonify(ok=True,emailStatus=info.get('emailStatus','unknown'),duplicate=True)
         return fail('Ticket outcome pending or unknown. Contact IT before submitting again.',409)
     title='[TEST] '+title
-    details += '\n\nSource: Appraisals TEST 02.9.5a\nStore: '+str(u.get('homeStore') or ', '.join(u.get('locations',[])))+'\nTicket reference: '+request_id
+    details += '\n\nSource: Appraisals TEST 02.9.5b\nStore: '+str(u.get('homeStore') or ', '.join(u.get('locations',[])))+'\nTicket reference: '+request_id
     now=datetime.datetime.now(datetime.timezone.utc).isoformat()
     row=[now,u.get('name',u['email']),u['email'],title,details,u['email'],'','New','']
     try:
@@ -593,10 +595,10 @@ def retry_notification(record_id):
     return jsonify(notification=notify_export(r,rev,export['url'],pdf))
 
 @app.get('/api/health')
-def health():return jsonify(status='ok',environment='TEST',version='02.9.5a')
+def health():return jsonify(status='ok',environment='TEST',version='02.9.5b')
 
 if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.getenv('PORT','8080')))
 
-# Build: 02.9.5a navigation polish 20261129-r1
+# Build: 02.9.5b navigation polish 20261129-r1
 
 # Employee layout build 20261129-r3
