@@ -58,10 +58,10 @@ def owns(u,r):
     return r.get('salesEmail','').lower() in [u['email']]+u.get('previousEmails',[])
 
 def visible(u,r):
-    return u['role']=='System Admin' or (u['role']=='Salesperson' and owns(u,r)) or (u['role'] in ('Store Admin','Store Manager') and r.get('store') in u.get('locations',[]))
+    return u['role']=='System Admin' or (r.get('store') in u.get('locations',[]) and (u['role'] in ('Store Admin','Store Manager') or (u['role']=='Salesperson' and owns(u,r))))
 
 def editable(u,r):
-    return u['role']=='System Admin' or (u['role']=='Salesperson' and owns(u,r)) or (u['role'] in ('Store Admin','Store Manager') and r.get('store') in u.get('locations',[]))
+    return u['role']=='System Admin' or (r.get('store') in u.get('locations',[]) and (u['role'] in ('Store Admin','Store Manager') or (u['role']=='Salesperson' and owns(u,r))))
 
 @app.errorhandler(PermissionError)
 def forbidden(e):return fail(str(e),403)
@@ -160,12 +160,10 @@ def create():
     # Bind request keys to the authenticated employee; avoid cross-user collisions.
     import hashlib
     key=hashlib.sha256((u['email']+'|'+request_id).encode()).hexdigest()
-    locations=u.get('locations',[])
-    store=u.get('homeStore','')
-    if store not in STORES or (u['role']!='System Admin' and store not in locations):
-        store=locations[0] if len(locations)==1 else ''
-    if not store:
-        return fail('Set a valid home store in the employee profile before creating an appraisal')
+    locations=STORES if u['role']=='System Admin' else u.get('locations',[])
+    store=body.get('store',u.get('homeStore',''))
+    if store not in STORES or store not in locations:
+        raise PermissionError('Store is not assigned to user')
     initials=str(u.get('dmsInitials','')).strip()[:20]
     @firestore.transactional
     def create_once(tx):
@@ -179,7 +177,10 @@ def create():
             existing=existing_ref.get(transaction=tx)
             if not existing.exists:
                 raise ValueError('Previously created appraisal is unavailable')
-            return existing.to_dict(),False
+            record=existing.to_dict()
+            if not visible(u,record):raise PermissionError('Store not permitted')
+            if meta.get('store',record.get('store'))!=store:raise ValueError('Request ID was reused for a different location')
+            return record,False
         counter=collection('counters').document('appraisals')
         snap=counter.get(transaction=tx)
         seq=((snap.to_dict() or {}).get('seq',0)+1) if snap.exists else 1
@@ -189,7 +190,7 @@ def create():
         r={'id':record_id,'status':status,'form':body['form'],'formName':str(body.get('formName',''))[:250], 'version':1,'salesEmail':u['email'],'salesName':u.get('name',u['email']),'initials':initials,'store':store,'created':now,'updated':now,'serial':'','make':'','model':'','customer':'','stock':'','data':{'salesinitials':initials,'location':store},'revisions':0,'audit':[{'at':now,'by':u['email'],'action':'BLANK_PRINTED' if body['mode']=='blank' else 'CREATED'}]}
         tx.set(counter,{'seq':seq})
         tx.create(collection('records').document(record_id),r)
-        tx.create(idem_ref,{'recordId':record_id,'mode':body['mode'],'form':body['form'],'created':now,'email':u['email']})
+        tx.create(idem_ref,{'recordId':record_id,'mode':body['mode'],'form':body['form'],'store':store,'created':now,'email':u['email']})
         return r,True
     try:
         record,created=create_once(client.transaction())
@@ -227,9 +228,14 @@ def update(record_id):
         elif requested_revision!=previous_revision:raise ValueError('Revision changes require submission')
         updates['revisions']=requested_revision
         if 'data' in updates and (not isinstance(updates['data'],dict) or len(str(updates['data']))>250000):raise ValueError('Invalid form data')
-        if 'store' in updates and updates['store'] not in STORES:raise ValueError('Invalid store')
-        if u['role']!='System Admin' and 'store' in updates and updates['store'] not in u.get('locations',[]):raise PermissionError('Store is not assigned to user')
-        if u['role']!='System Admin' and u['role']!='Salesperson' and old.get('store') not in u.get('locations',[]):raise PermissionError('Store not permitted')
+        store=updates.get('store',old.get('store'))
+        if store not in STORES:raise ValueError('Invalid store')
+        if u['role']!='System Admin' and store not in u.get('locations',[]):raise PermissionError('Store is not assigned to user')
+        if 'data' in updates or 'store' in updates:
+            data=dict(updates.get('data',old.get('data') or {}))
+            if 'location' in data and 'data' in updates and data['location']!=store:raise ValueError('Form location must match appraisal store')
+            data['location']=store
+            updates['data']=data
         updates['updated']=datetime.datetime.now(datetime.timezone.utc).isoformat()
         if newstatus=='Finalized':
             updates['submittedBy']=u['email']
@@ -444,7 +450,7 @@ def submit_support_ticket():
         if info.get('status')=='saved':return jsonify(ok=True,emailStatus=info.get('emailStatus','unknown'),duplicate=True)
         return fail('Ticket outcome pending or unknown. Contact IT before submitting again.',409)
     title='[TEST] '+title
-    details += '\n\nSource: Appraisals TEST 02.9.5d\nStore: '+str(u.get('homeStore') or ', '.join(u.get('locations',[])))+'\nTicket reference: '+request_id
+    details += '\n\nSource: Appraisals TEST 02.9.5e\nStore: '+str(u.get('homeStore') or ', '.join(u.get('locations',[])))+'\nTicket reference: '+request_id
     now=datetime.datetime.now(datetime.timezone.utc).isoformat()
     row=[now,u.get('name',u['email']),u['email'],title,details,u['email'],'','New','']
     try:
@@ -588,10 +594,10 @@ def retry_notification(record_id):
     return jsonify(notification=notify_export(r,rev,export['url'],pdf))
 
 @app.get('/api/health')
-def health():return jsonify(status='ok',environment='TEST',version='02.9.5d')
+def health():return jsonify(status='ok',environment='TEST',version='02.9.5e')
 
 if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.getenv('PORT','8080')))
 
-# Build: 02.9.5d navigation polish 20261129-r1
+# Build: 02.9.5e navigation polish 20261129-r1
 
 # Employee layout build 20261129-r3
