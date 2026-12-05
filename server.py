@@ -72,11 +72,46 @@ def unexpected(e):
 
 @app.get('/')
 def index():return send_from_directory('.','index.html')
+
+def base_forms():
+    with open(os.path.join(os.path.dirname(__file__),'index.html'),encoding='utf-8') as f:
+        raw=f.read().split('const FORMS=',1)[1]
+    return json.JSONDecoder().raw_decode(raw)[0]
+
+def catalog(ref=None,tx=None):
+    ref=ref or collection('form_config').document('published')
+    snap=ref.get(transaction=tx) if tx else ref.get()
+    return snap.to_dict() if snap.exists else {'revision':0,'forms':base_forms(),'labels':{}}
+
+@app.put('/api/form-catalog')
+def publish_catalog():
+    u=employee_admin()
+    body=request.get_json(silent=True) or {}
+    forms=body.get('forms'); labels=body.get('labels')
+    if not isinstance(forms,list) or not isinstance(labels,dict) or not forms or len(forms)>150:return fail('Invalid catalog')
+    if len(json.dumps(forms,ensure_ascii=False).encode())>700000:return fail('Catalog too large')
+    if any(not isinstance(f,dict) or not isinstance(f.get('title'),str) or not f['title'].strip() or not isinstance(f.get('rows'),list) or any(not isinstance(r,dict) or not isinstance(r.get('label'),str) for r in f['rows']) for f in forms):return fail('Invalid form definition')
+    keys={'date','stock','desc','location','salesinitials','asking','make','model','year','serial','trade','purchased','unitloc'}
+    if any(k not in keys or not isinstance(v,str) or not v.strip() or len(v)>80 for k,v in labels.items()):return fail('Invalid shared labels')
+    ref=collection('form_config').document('published')
+    @firestore.transactional
+    def commit(tx):
+        old=catalog(ref,tx)
+        if body.get('revision')!=old['revision']:return None
+        if len(forms)<len(old['forms']):raise ValueError('Existing form indexes cannot be removed')
+        new={'revision':old['revision']+1,'forms':forms,'labels':labels,'publishedBy':u['email'],'publishedAt':datetime.datetime.now(datetime.timezone.utc).isoformat()}
+        tx.set(collection('form_versions').document(str(old['revision'])),old)
+        tx.set(ref,new)
+        return new
+    try: result=commit(client.transaction())
+    except ValueError as e:return fail(str(e))
+    return jsonify(result) if result else fail('Catalog changed; reload before publishing',409)
+
 @app.get('/api/bootstrap')
 def bootstrap():
     u=user()
     records=[s.to_dict() for s in collection('records').stream() if visible(u,s.to_dict())]
-    return jsonify(user=u,records=records)
+    return jsonify(user=u,records=records,catalog=catalog())
 
 def employee_admin():
     u=user()
@@ -181,6 +216,8 @@ def create():
             if not visible(u,record):raise PermissionError('Store not permitted')
             if meta.get('store',record.get('store'))!=store:raise ValueError('Request ID was reused for a different location')
             return record,False
+        cfg=catalog(tx=tx)
+        if body['form']>=len(cfg['forms']):raise ValueError('Invalid form')
         counter=collection('counters').document('appraisals')
         snap=counter.get(transaction=tx)
         seq=((snap.to_dict() or {}).get('seq',0)+1) if snap.exists else 1
@@ -188,6 +225,7 @@ def create():
         record_id=f'{datetime.datetime.now().year%100:02d}-{seq:05d}'
         status='Blank Printed' if body['mode']=='blank' else 'Draft'
         r={'id':record_id,'status':status,'form':body['form'],'formName':str(body.get('formName',''))[:250], 'version':1,'salesEmail':u['email'],'salesName':u.get('name',u['email']),'initials':initials,'store':store,'created':now,'updated':now,'serial':'','make':'','model':'','customer':'','stock':'','data':{'salesinitials':initials,'location':store},'revisions':0,'audit':[{'at':now,'by':u['email'],'action':'BLANK_PRINTED' if body['mode']=='blank' else 'CREATED'}]}
+        r.update(formSnapshot=cfg['forms'][body['form']],sharedLabels=cfg.get('labels',{}),formCatalogRevision=cfg['revision'],formName=cfg['forms'][body['form']]['title'])
         tx.set(counter,{'seq':seq})
         tx.create(collection('records').document(record_id),r)
         tx.create(idem_ref,{'recordId':record_id,'mode':body['mode'],'form':body['form'],'store':store,'created':now,'email':u['email']})
@@ -594,7 +632,7 @@ def retry_notification(record_id):
     return jsonify(notification=notify_export(r,rev,export['url'],pdf))
 
 @app.get('/api/health')
-def health():return jsonify(status='ok',environment='TEST',version='02.9.7')
+def health():return jsonify(status='ok',environment='TEST',version='02.9.8')
 
 if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.getenv('PORT','8080')))
 
