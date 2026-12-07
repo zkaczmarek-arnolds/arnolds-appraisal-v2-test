@@ -114,7 +114,7 @@ def publish_catalog():
                 if not isinstance(f.get('label'),str) or not f['label'].strip() or len(f['label'])>80 or f.get('type') not in ('text','longtext','number','date','dropdown','radio','checkboxes','yesno') or type(f.get('required')) is not bool or type(f.get('hidden')) is not bool:raise ValueError('Invalid built-in field')
                 opts=f.get('options',[])
                 if not isinstance(opts,list) or len(opts)>50 or any(not isinstance(o,str) or not o.strip() or len(o)>100 for o in opts) or (f['type'] in ('dropdown','radio','checkboxes') and not opts):raise ValueError('Invalid built-in choices')
-                if f['key']=='location' and (f['hidden'] or not f['required'] or f['type']!='text'):raise ValueError('Location is protected')
+                if f['key']=='location' and f['type']!='text':raise ValueError('Location is protected')
         new={'builtInFields':builtins,'sharedFields':fields,'revision':old['revision']+1,'forms':forms,'labels':labels,'publishedBy':u['email'],'publishedAt':datetime.datetime.now(datetime.timezone.utc).isoformat()}
         tx.set(collection('form_versions').document(str(old['revision'])),old)
         tx.set(ref,new)
