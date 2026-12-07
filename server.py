@@ -99,7 +99,15 @@ def publish_catalog():
         old=catalog(ref,tx)
         if body.get('revision')!=old['revision']:return None
         if len(forms)<len(old['forms']):raise ValueError('Existing form indexes cannot be removed')
-        new={'revision':old['revision']+1,'forms':forms,'labels':labels,'publishedBy':u['email'],'publishedAt':datetime.datetime.now(datetime.timezone.utc).isoformat()}
+        fields=body.get('sharedFields',old.get('sharedFields',[]))
+        if not isinstance(fields,list) or len(fields)>50:raise ValueError('Invalid shared fields')
+        seen=set()
+        for f in fields:
+            if not isinstance(f,dict) or not re.fullmatch(r'shared_[a-f0-9]{32}',str(f.get('key',''))) or f['key'] in seen or not isinstance(f.get('label'),str) or not f['label'].strip() or len(f['label'])>100 or f.get('type') not in ('text','longtext','number','date','dropdown','radio','checkboxes','yesno') or type(f.get('required')) is not bool:raise ValueError('Invalid shared field')
+            seen.add(f['key'])
+            opts=f.get('options',[])
+            if not isinstance(opts,list) or len(opts)>50 or any(not isinstance(o,str) or not o.strip() or len(o)>100 for o in opts) or (f['type'] in ('dropdown','radio','checkboxes') and not opts):raise ValueError('Invalid shared choices')
+        new={'sharedFields':fields,'revision':old['revision']+1,'forms':forms,'labels':labels,'publishedBy':u['email'],'publishedAt':datetime.datetime.now(datetime.timezone.utc).isoformat()}
         tx.set(collection('form_versions').document(str(old['revision'])),old)
         tx.set(ref,new)
         return new
@@ -225,7 +233,7 @@ def create():
         record_id=f'{datetime.datetime.now().year%100:02d}-{seq:05d}'
         status='Blank Printed' if body['mode']=='blank' else 'Draft'
         r={'id':record_id,'status':status,'form':body['form'],'formName':str(body.get('formName',''))[:250], 'version':1,'salesEmail':u['email'],'salesName':u.get('name',u['email']),'initials':initials,'store':store,'created':now,'updated':now,'serial':'','make':'','model':'','customer':'','stock':'','data':{'salesinitials':initials,'location':store},'revisions':0,'audit':[{'at':now,'by':u['email'],'action':'BLANK_PRINTED' if body['mode']=='blank' else 'CREATED'}]}
-        r.update(formSnapshot=cfg['forms'][body['form']],sharedLabels=cfg.get('labels',{}),formCatalogRevision=cfg['revision'],formName=cfg['forms'][body['form']]['title'])
+        r.update(sharedFields=cfg.get('sharedFields',[]),formSnapshot=cfg['forms'][body['form']],sharedLabels=cfg.get('labels',{}),formCatalogRevision=cfg['revision'],formName=cfg['forms'][body['form']]['title'])
         tx.set(counter,{'seq':seq})
         tx.create(collection('records').document(record_id),r)
         tx.create(idem_ref,{'recordId':record_id,'mode':body['mode'],'form':body['form'],'store':store,'created':now,'email':u['email']})
@@ -274,6 +282,11 @@ def update(record_id):
             if 'location' in data and 'data' in updates and data['location']!=store:raise ValueError('Form location must match appraisal store')
             data['location']=store
             updates['data']=data
+        if newstatus=='Finalized':
+            values=updates.get('data',old.get('data',{}))
+            for f in old.get('sharedFields',[]):
+                v=values.get(f['key'])
+                if f['required'] and (v is None or v==[] or not str(v).strip()):raise ValueError('Required shared field: '+f['label'])
         updates['updated']=datetime.datetime.now(datetime.timezone.utc).isoformat()
         if newstatus=='Finalized':
             updates['submittedBy']=u['email']
