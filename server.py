@@ -9,9 +9,10 @@ from googleapiclient.http import MediaIoBaseUpload
 from googleapiclient.errors import HttpError
 
 app=Flask(__name__,static_folder=None)
-client=firestore.Client()
+EXPECTED_PROJECT='arnolds-appraisal-test'
+client=firestore.Client(project=EXPECTED_PROJECT)
 AUDIENCE=os.environ.get('IAP_AUDIENCE','')
-COLLECTION_PREFIX=os.environ.get('COLLECTION_PREFIX','test_')
+COLLECTION_PREFIX='test_'
 ALLOWED_DOMAIN=os.environ.get('ALLOWED_DOMAIN','arnoldsinc.com').lower()
 BOOTSTRAP_ADMIN=os.environ.get('BOOTSTRAP_ADMIN_EMAIL','').lower()
 STORES=['St. Cloud','St. Martin','Kimball','Glencoe','Willmar','Mankato','Alden','Eyota']
@@ -522,7 +523,7 @@ def submit_support_ticket():
         if info.get('status')=='saved':return jsonify(ok=True,emailStatus=info.get('emailStatus','unknown'),duplicate=True)
         return fail('Ticket outcome pending or unknown. Contact IT before submitting again.',409)
     title='[TEST] '+title
-    details += '\n\nSource: Appraisals TEST 02.9.5e\nStore: '+str(u.get('homeStore') or ', '.join(u.get('locations',[])))+'\nTicket reference: '+request_id
+    details += '\n\nSource: Appraisals 1.0.0 TEST\nStore: '+str(u.get('homeStore') or ', '.join(u.get('locations',[])))+'\nTicket reference: '+request_id
     now=datetime.datetime.now(datetime.timezone.utc).isoformat()
     row=[now,u.get('name',u['email']),u['email'],title,details,u['email'],'','New','']
     try:
@@ -559,6 +560,7 @@ def submit_support_ticket():
 
 @app.post('/api/support/ask')
 def support_ask():
+    return fail('AI support is disabled for launch.',503)
     try:
         u=user()
     except PermissionError:
@@ -666,7 +668,7 @@ def retry_notification(record_id):
     return jsonify(notification=notify_export(r,rev,export['url'],pdf))
 
 @app.get('/api/health')
-def health():return jsonify(status='ok',environment='TEST',version='02.9.8')
+def health():return jsonify(status='ok',environment='TEST',version='1.0.0')
 
 if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.getenv('PORT','8080')))
 
