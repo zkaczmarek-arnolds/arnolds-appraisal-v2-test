@@ -107,7 +107,15 @@ def publish_catalog():
             seen.add(f['key'])
             opts=f.get('options',[])
             if not isinstance(opts,list) or len(opts)>50 or any(not isinstance(o,str) or not o.strip() or len(o)>100 for o in opts) or (f['type'] in ('dropdown','radio','checkboxes') and not opts):raise ValueError('Invalid shared choices')
-        new={'sharedFields':fields,'revision':old['revision']+1,'forms':forms,'labels':labels,'publishedBy':u['email'],'publishedAt':datetime.datetime.now(datetime.timezone.utc).isoformat()}
+        builtins=body.get('builtInFields',old.get('builtInFields'))
+        if builtins is not None:
+            if not isinstance(builtins,list) or len(builtins)!=len(keys) or any(not isinstance(f,dict) for f in builtins) or {f.get('key') for f in builtins}!=keys:raise ValueError('Invalid built-in fields')
+            for f in builtins:
+                if not isinstance(f.get('label'),str) or not f['label'].strip() or len(f['label'])>80 or f.get('type') not in ('text','longtext','number','date','dropdown','radio','checkboxes','yesno') or type(f.get('required')) is not bool or type(f.get('hidden')) is not bool:raise ValueError('Invalid built-in field')
+                opts=f.get('options',[])
+                if not isinstance(opts,list) or len(opts)>50 or any(not isinstance(o,str) or not o.strip() or len(o)>100 for o in opts) or (f['type'] in ('dropdown','radio','checkboxes') and not opts):raise ValueError('Invalid built-in choices')
+                if f['key']=='location' and (f['hidden'] or not f['required'] or f['type']!='text'):raise ValueError('Location is protected')
+        new={'builtInFields':builtins,'sharedFields':fields,'revision':old['revision']+1,'forms':forms,'labels':labels,'publishedBy':u['email'],'publishedAt':datetime.datetime.now(datetime.timezone.utc).isoformat()}
         tx.set(collection('form_versions').document(str(old['revision'])),old)
         tx.set(ref,new)
         return new
@@ -233,7 +241,7 @@ def create():
         record_id=f'{datetime.datetime.now().year%100:02d}-{seq:05d}'
         status='Blank Printed' if body['mode']=='blank' else 'Draft'
         r={'id':record_id,'status':status,'form':body['form'],'formName':str(body.get('formName',''))[:250], 'version':1,'salesEmail':u['email'],'salesName':u.get('name',u['email']),'initials':initials,'store':store,'created':now,'updated':now,'serial':'','make':'','model':'','customer':'','stock':'','data':{'salesinitials':initials,'location':store},'revisions':0,'audit':[{'at':now,'by':u['email'],'action':'BLANK_PRINTED' if body['mode']=='blank' else 'CREATED'}]}
-        r.update(sharedFields=cfg.get('sharedFields',[]),formSnapshot=cfg['forms'][body['form']],sharedLabels=cfg.get('labels',{}),formCatalogRevision=cfg['revision'],formName=cfg['forms'][body['form']]['title'])
+        r.update(builtInFields=cfg.get('builtInFields'),sharedFields=cfg.get('sharedFields',[]),formSnapshot=cfg['forms'][body['form']],sharedLabels=cfg.get('labels',{}),formCatalogRevision=cfg['revision'],formName=cfg['forms'][body['form']]['title'])
         tx.set(counter,{'seq':seq})
         tx.create(collection('records').document(record_id),r)
         tx.create(idem_ref,{'recordId':record_id,'mode':body['mode'],'form':body['form'],'store':store,'created':now,'email':u['email']})
@@ -260,7 +268,7 @@ def update(record_id):
         newstatus=body.get('status',old['status'])
         transitions={'Draft':{'Draft','Finalized','Unused'},'Blank Printed':{'Blank Printed','Draft','Finalized','Unused'},'Submitted':{'Finalized'},'Finalized':{'Finalized'},'Unused':set(),'Void':set()}
         if newstatus not in transitions.get(old['status'],set()):raise ValueError('Invalid status transition')
-        if newstatus=='Finalized' and not str(body.get('serial',old.get('serial',''))).strip():raise ValueError('Serial number required')
+        if newstatus=='Finalized' and old.get('builtInFields') is None and not str(body.get('serial',old.get('serial',''))).strip():raise ValueError('Serial number required')
         allowed=('status','serial','make','model','customer','stock','data','initials','store','revisions')
         updates={k:body[k] for k in allowed if k in body}
         previous_revision=int(old.get('revisions',0))
@@ -284,9 +292,9 @@ def update(record_id):
             updates['data']=data
         if newstatus=='Finalized':
             values=updates.get('data',old.get('data',{}))
-            for f in old.get('sharedFields',[]):
+            for f in (old.get('builtInFields') or [])+old.get('sharedFields',[]):
                 v=values.get(f['key'])
-                if f['required'] and (v is None or v==[] or not str(v).strip()):raise ValueError('Required shared field: '+f['label'])
+                if not f.get('hidden') and f['required'] and (v is None or v==[] or not str(v).strip()):raise ValueError('Required shared field: '+f['label'])
         updates['updated']=datetime.datetime.now(datetime.timezone.utc).isoformat()
         if newstatus=='Finalized':
             updates['submittedBy']=u['email']
