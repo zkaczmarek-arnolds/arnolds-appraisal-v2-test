@@ -18,6 +18,9 @@ STORES=['St. Cloud','St. Martin','Kimball','Glencoe','Willmar','Mankato','Alden'
 ROLES=['Salesperson','Store Admin','Store Manager','System Admin']
 
 def collection(name): return client.collection(COLLECTION_PREFIX+name)
+def stores_for(cfg=None):
+    return (cfg if cfg is not None else catalog()).get("stores", STORES)
+
 def fail(message,code=400): return jsonify(error=message),code
 
 def identity():
@@ -41,7 +44,7 @@ def user():
         if u.get('role') not in ROLES: raise PermissionError('Invalid account role')
         if u.get('renamedTo') or not u.get('active',False): raise PermissionError('Account disabled')
     elif email==BOOTSTRAP_ADMIN:
-        u={'email':email,'name':email.split('@')[0],'role':'System Admin','locations':STORES,'active':True}
+        u={'email':email,'name':email.split('@')[0],'role':'System Admin','locations':stores_for(),'active':True}
         collection('users').document(email).set(u)
     else: raise PermissionError('Account is not provisioned in TEST')
     u['email']=email
@@ -114,8 +117,15 @@ def publish_catalog():
                 if not isinstance(f.get('label'),str) or not f['label'].strip() or len(f['label'])>80 or f.get('type') not in ('text','longtext','number','date','dropdown','radio','checkboxes','yesno') or type(f.get('required')) is not bool or type(f.get('hidden')) is not bool:raise ValueError('Invalid built-in field')
                 opts=f.get('options',[])
                 if not isinstance(opts,list) or len(opts)>50 or any(not isinstance(o,str) or not o.strip() or len(o)>100 for o in opts) or (f['type'] in ('dropdown','radio','checkboxes') and not opts):raise ValueError('Invalid built-in choices')
-                if f['key']=='location' and f['type']!='text':raise ValueError('Location is protected')
-        new={'builtInFields':builtins,'sharedFields':fields,'revision':old['revision']+1,'forms':forms,'labels':labels,'publishedBy':u['email'],'publishedAt':datetime.datetime.now(datetime.timezone.utc).isoformat()}
+                if f['key']=='location' and f['type'] not in ('text','dropdown','radio'):raise ValueError('Location must use a single authorized store')
+        stores=stores_for(old)
+        if builtins is not None:
+            loc=next(f for f in builtins if f['key']=='location')
+            if loc['type']=='text':loc['type']='dropdown';loc['options']=stores
+            proposed=loc.get('options',[])
+            if not isinstance(proposed,list) or len(proposed)>50 or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .&'-]{0,59}",x) or x!=x.strip() or x in ('.','..') for x in proposed) or len({x.casefold() for x in proposed})!=len(proposed) or not set(stores).issubset(proposed):raise ValueError('Locations may be added, but existing names must be retained')
+            stores=proposed
+        new={'stores':stores,'builtInFields' :builtins,'sharedFields':fields,'revision':old['revision']+1,'forms':forms,'labels':labels,'publishedBy':u['email'],'publishedAt':datetime.datetime.now(datetime.timezone.utc).isoformat()}
         tx.set(collection('form_versions').document(str(old['revision'])),old)
         tx.set(ref,new)
         return new
@@ -127,7 +137,10 @@ def publish_catalog():
 def bootstrap():
     u=user()
     records=[s.to_dict() for s in collection('records').stream() if visible(u,s.to_dict())]
-    return jsonify(user=u,records=records,catalog=catalog())
+    cfg=catalog()
+    cfg["stores"]=stores_for(cfg)
+    if u["role"]=="System Admin":u["locations"]=cfg["stores"]
+    return jsonify(user=u,records=records,catalog=cfg)
 
 def employee_admin():
     u=user()
@@ -157,11 +170,11 @@ def save_employee(email):
     if new_email!=email and (request.method=='POST' or email==actor['email'] or email==BOOTSTRAP_ADMIN or new_email==BOOTSTRAP_ADMIN): return fail('This account email cannot be changed',409)
     name=b.get('name'); role=b.get('role'); home=b.get('homeStore'); initials=b.get('dmsInitials'); locations=b.get('locations'); active=b.get('active')
     if not isinstance(name,str) or not name.strip() or len(name)>120: return fail('Valid full name required')
-    if role not in ROLES or home not in STORES or not isinstance(active,bool): return fail('Invalid role, location or status')
+    if role not in ROLES or home not in stores_for() or not isinstance(active,bool): return fail('Invalid role, location or status')
     if not isinstance(initials,str) or not re.fullmatch(r'[A-Za-z0-9]{1,20}',initials): return fail('Valid Salesperson ID required')
-    if not isinstance(locations,list) or any(x not in STORES for x in locations): return fail('Invalid additional locations')
+    if not isinstance(locations,list) or any(x not in stores_for() for x in locations): return fail('Invalid additional locations')
     if email==actor['email'] and (role!='System Admin' or not active): return fail('You cannot deactivate or demote your own account',409)
-    data=dict(email=new_email,name=name.strip(),role=role,homeStore=home,dmsInitials=initials.upper(),locations=STORES if role=='System Admin' else list(dict.fromkeys([home]+locations)),active=active)
+    data=dict(email=new_email,name=name.strip(),role=role,homeStore=home,dmsInitials=initials.upper(),locations=stores_for() if role=='System Admin' else list(dict.fromkeys([home]+locations)),active=active)
     ref=collection('users').document(email); audit=collection('employee_audit').document(); creating=request.method=='POST'
     @firestore.transactional
     def commit(tx):
@@ -211,9 +224,9 @@ def create():
     # Bind request keys to the authenticated employee; avoid cross-user collisions.
     import hashlib
     key=hashlib.sha256((u['email']+'|'+request_id).encode()).hexdigest()
-    locations=STORES if u['role']=='System Admin' else u.get('locations',[])
+    locations=stores_for() if u['role']=='System Admin' else u.get('locations',[])
     store=body.get('store',u.get('homeStore',''))
-    if store not in STORES or store not in locations:
+    if store not in stores_for() or store not in locations:
         raise PermissionError('Store is not assigned to user')
     initials=str(u.get('dmsInitials','')).strip()[:20]
     @firestore.transactional
@@ -283,7 +296,7 @@ def update(record_id):
         updates['revisions']=requested_revision
         if 'data' in updates and (not isinstance(updates['data'],dict) or len(str(updates['data']))>250000):raise ValueError('Invalid form data')
         store=updates.get('store',old.get('store'))
-        if store not in STORES:raise ValueError('Invalid store')
+        if store not in stores_for():raise ValueError('Invalid store')
         if u['role']!='System Admin' and store not in u.get('locations',[]):raise PermissionError('Store is not assigned to user')
         if 'data' in updates or 'store' in updates:
             data=dict(updates.get('data',old.get('data') or {}))
@@ -397,7 +410,7 @@ def export_submitted(record_id):
         # Latest export lives at the appraisal root; older submissions are archived.
         service=drive_service()
         store=r.get('store')
-        if store not in STORES:return fail('Invalid appraisal store')
+        if store not in stores_for():return fail('Invalid appraisal store')
         def safe_name(value, fallback, limit=90):
             value=re.sub(r'[\\/<>:"|?*\x00-\x1f]+',' ',str(value or '')).strip(' .')
             return (value[:limit].strip(' .') or fallback)
@@ -593,7 +606,7 @@ def notification_settings():
     ref=collection('settings').document('notifications')
     if request.method=='GET':return jsonify(stores=(ref.get().to_dict() or {}).get('stores',{}),testEmail=os.getenv('APPRAISAL_TEST_EMAIL',''),itRecipients=(ref.get().to_dict() or {}).get('itRecipients',['itadmin@arnoldsinc.com']))
     body=request.get_json(silent=True) or {}; stores=body.get('stores')
-    if not isinstance(stores,dict) or set(stores)!=set(STORES):return fail('Invalid stores')
+    if not isinstance(stores,dict) or set(stores)!=set(stores_for()):return fail('Invalid stores')
     for store, groups in stores.items():
         if not isinstance(groups,dict) or set(groups)!={'admin','manager'}:return fail('Invalid recipient groups')
         for addresses in groups.values():
