@@ -75,7 +75,25 @@ def unexpected(e):
     return fail('Server request failed. Check Cloud Run logs.',500)
 
 @app.get('/')
-def index():return send_from_directory('.','index.html')
+def index():
+    try:
+        user()
+    except PermissionError:
+        return restricted_page(True),403
+    except Exception:
+        app.logger.exception('Application authorization unavailable')
+        return restricted_page(False),503
+    return send_from_directory('.', 'index.html')
+
+def restricted_page(denied):
+    title = 'Access Denied' if denied else 'Appraisal System Unavailable'
+    message = ('Your account is not authorized to access Arnold’s Equipment Appraisal System.' if denied else 'We could not verify your access. Please try again later.')
+    return f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title><body style="font:16px Arial;background:#f4f4f4;margin:0"><header style="background:white;border-bottom:4px solid #b51c22;padding:24px"><strong>ARNOLD’S | Equipment Appraisal System</strong></header><main style="max-width:600px;margin:48px auto;padding:28px;background:white;border-radius:12px"><h1>{title}</h1><p>{message}</p><p>Contact IT: <a href="mailto:itadmin@arnoldsinc.com">itadmin@arnoldsinc.com</a></p><p>Version 1.0.0</p></main></body></html>'''
+
+@app.after_request
+def prevent_sensitive_cache(response):
+    response.headers['Cache-Control']='no-store, private'
+    return response
 
 def base_forms():
     with open(os.path.join(os.path.dirname(__file__),'index.html'),encoding='utf-8') as f:
@@ -560,6 +578,7 @@ def submit_support_ticket():
 
 @app.post('/api/support/ask')
 def support_ask():
+    user()
     return fail('AI support is disabled for launch.',503)
     try:
         u=user()
