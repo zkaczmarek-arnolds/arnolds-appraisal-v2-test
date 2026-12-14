@@ -1,5 +1,6 @@
 import os, re, datetime, io, json, hashlib, mimetypes
 from flask import Flask, request, jsonify, send_from_directory
+from werkzeug.exceptions import HTTPException
 from google.cloud import firestore
 from google.auth.transport.requests import Request
 from google.oauth2 import id_token
@@ -69,6 +70,13 @@ def editable(u,r):
 
 @app.errorhandler(PermissionError)
 def forbidden(e):return fail(str(e),403)
+@app.errorhandler(HTTPException)
+def http_error(e):
+    response = e.get_response()
+    response.set_data(json.dumps({"error": e.name}))
+    response.content_type = "application/json"
+    return response
+
 @app.errorhandler(Exception)
 def unexpected(e):
     app.logger.exception('Request failed')
